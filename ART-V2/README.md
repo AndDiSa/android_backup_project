@@ -16,7 +16,7 @@ ART-V2 is a Groovy-based implementation of the Android Backup Project, providing
 
 * `adb` installed and in execution path.
 * Root access on the target device either by adb insecure or e.g. Magisk
-* Java 21+ and Gradle.
+* Java 11+ to run `ART-V2.jar` (JDK 17+ / 21+ and Gradle to build from source).
 
 ## Usage
 

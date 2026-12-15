@@ -59,3 +59,12 @@ java {
         languageVersion = JavaLanguageVersion.of(21)
     }
 }
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 11
+}
+
+tasks.withType(GroovyCompile).configureEach {
+    sourceCompatibility = '11'
+    targetCompatibility = '11'
+}
