@@ -60,12 +60,14 @@ class DeviceInfoHandler {
         def allPackages = []
         new File(directory).eachFileMatch(~/app_.*.tar.gz/) { file -> allPackages.add(file.getName()) }
         for (String p : allPackages) {
-            String packageName = p.replace("app_", "").replace(".tar.gz", "")
+            String packageName = p.replaceFirst("^app_", "").replaceFirst("\\.tar\\.gz\$", "")
             if (filter == null || filter.trim().isEmpty() || packageName.matches(filter)) {
                 BackupPackage bp = new BackupPackage()
                 bp.packageName = packageName
-                bp.localAppPath = directory + p
-                bp.localDataPath = bp.localAppPath.replace("app_", "data_")
+                bp.localAppPath = new File(directory, p).path
+                bp.localDataPath = new File(directory, "data_${packageName}.tar.gz").path
+                bp.localDeDataPath = new File(directory, "data_de_${packageName}.tar.gz").path
+                bp.localExtDataPath = new File(directory, "extdata_${packageName}.tar.gz").path
                 bp.selected = false
                 bp.successful = false
                 packages.add(bp)

@@ -57,11 +57,18 @@ backup- and restore process remotely.
 
 ### backup_apps.sh
 
-./backup_apps.sh [--system-apps] [--user <ID|Name>]
+`./backup_apps.sh [--system-apps] [--external-data] [--user <ID|Name>]`
 
-This script creates a backup of all user (and system) applications and their data.
-The backup files will be stored in a directory newly created named by the device
-and the current date.
+This script creates a backup of all user (and optionally system) applications and their data:
+* APKs (`app_<pkg>.tar.gz`, excluding compiled `oat/` and extracted `lib/` regenerated on install)
+* Credential-Encrypted app data (`data_<pkg>.tar.gz` from `/data/data/<pkg>` or `/data/user/<id>/<pkg>`)
+* Device-Encrypted app data (`data_de_<pkg>.tar.gz` from `/data/user_de/<id>/<pkg>`, when non-empty)
+* External app data (`extdata_<pkg>.tar.gz` from `/sdcard/Android/data/<pkg>`, when `--external-data` is passed)
+* Installer attribution (`installers.txt`) and granted runtime permissions (`permissions.txt`)
+
+Compiled ART/OAT artifacts (`*/oat`, `*.odex`, `*.vdex`, `*.art`) and caches (`cache/`, `code_cache/`, `app_pccache*`, WebView caches) are automatically excluded on **both backup and restore** to prevent cross-version crashes (such as CompactDex mismatches when migrating from Android 13 to Android 15+).
+
+The backup files will be stored in a newly created directory named by the device, date, and build ID.
 
 If `--user` is specified, it will backup apps from the given user profile (e.g. a Work Profile).
 You can find user IDs and names by running `adb shell pm list users`.
@@ -70,12 +77,9 @@ Common values are `0` (Main User) or `Island` (if using the Island app for work 
 
 ### restore_apps.sh
 
-./restore_apps.sh <directory_name> [--user <ID|Name>] [apps...]
+`./restore_apps.sh <directory_name> [--user <ID|Name>] [--rate-limit <rate>|--no-rate-limit] [apps...]`
 
-This script restores the apps and their data of a previous backup created by
-backup_apps.sh from `<directory_name>`. By default **all** the apps and data
-found in the given directory will be restored, or you can specify one or more
-`app_*.tar.gz` archives to restore selectively.
+This script restores the apps, CE/DE data, optional external app data (`extdata_*.tar.gz`, if present), installer attribution, and runtime permissions (`permissions.txt`, if present) from a previous backup created by `backup_apps.sh` in `<directory_name>`. By default **all** the apps and data found in the given directory will be restored, or you can specify one or more `app_*.tar.gz` archives to restore selectively. Single-app failures are logged without aborting the rest of the batch, and version downgrades are permitted (`-d`).
 
 The `--user` flag allows restoring into a specific user profile. If not provided,
 the script will try to use the user ID/name saved in the backup metadata,
@@ -160,6 +164,7 @@ implications for backups and restores:
    - Hardware keys & FBE: `/data/unencrypted`, `/data/misc/vold`, `/data/misc/keystore`
    - Lockscreen credentials across all users: `*/spblob*`, `*gatekeeper*`
    - APEX modules & staging: `/data/apex`, `/data/misc/apexdata`, `/data/app-staging`, `/data/rollback*`
+   - Stale ART/package caches: `/data/dalvik-cache`, `/data/system/package_cache`
    - Ephemeral runtime: `/data/vendor/var/run`, `/data/per_boot`, `/data/anr`, `/data/tombstones`, `/data/gsi`
 4. **USB Transfer Throttling (`--rate-limit`)**: On fast USB 3.1/3.2 connections, the host can push data 
    faster than the device can decompress and commit dirty pages to flash. This causes kernel memory pressure 

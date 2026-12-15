@@ -96,14 +96,32 @@ class RestoreHandler extends BackupRestoreHandler {
             }
         }
 
+        // Read permissions.txt if available
+        Map<String, List<String>> permissionsMap = [:].withDefault { [] }
+        File permsFile = new File(localBackupDirectory, "permissions.txt")
+        if (permsFile.exists()) {
+            permsFile.eachLine { line ->
+                line = line.trim()
+                if (line.startsWith("package:")) {
+                    def parts = line.substring("package:".length()).split("\\s+permission:")
+                    if (parts.length == 2) {
+                        permissionsMap[parts[0].trim()].add(parts[1].trim())
+                    }
+                }
+            }
+        }
+
         for (String p : allPackages) {
             BackupPackage bp = new BackupPackage()
-            bp.packageName = p.replace("app_", "").replace(".tar.gz", "")
-            bp.localAppPath = localBackupDirectory + p
-            bp.localDataPath = bp.localAppPath.replace("app_", "data_")
+            bp.packageName = p.replaceFirst("^app_", "").replaceFirst("\\.tar\\.gz\$", "")
+            bp.localAppPath = new File(localBackupDirectory, p).path
+            bp.localDataPath = new File(localBackupDirectory, "data_${bp.packageName}.tar.gz").path
+            bp.localDeDataPath = new File(localBackupDirectory, "data_de_${bp.packageName}.tar.gz").path
+            bp.localExtDataPath = new File(localBackupDirectory, "extdata_${bp.packageName}.tar.gz").path
             bp.selected = false
             bp.successful = false
             bp.installer = installers[bp.packageName]
+            bp.runtimePermissions = permissionsMap[bp.packageName] ?: []
             packages.add(bp)
         }
     }
@@ -174,9 +192,10 @@ class RestoreHandler extends BackupRestoreHandler {
                 doPackageRestore(bp)
             }
         }
-        // Fix SELinux labels for all restored app data
+        // Fix SELinux labels for all restored app data (both CE and DE)
         String dataDir = (userId == 0) ? "/data/data" : "/data/user/${userId}"
-        commander.execAsRoot("restorecon -FRDv ${dataDir}")
+        String deDataDir = "/data/user_de/${userId}"
+        commander.execAsRoot("restorecon -FRDv ${dataDir} ${deDataDir}")
     }
 
     /**
@@ -198,42 +217,60 @@ class RestoreHandler extends BackupRestoreHandler {
                 } else {
                     bp.dataDirectoryOnDevice = "/data/user/${userId}/" + bp.packageName
                 }
+                bp.deDataDirectoryOnDevice = "/data/user_de/${userId}/" + bp.packageName
+                bp.extDataDirectoryOnDevice = "/data/media/${userId}/Android/data/" + bp.packageName
                 break
             }
         }
     }
 
     /**
-     * Restores a single package: installs APK, clears data, and streams data archive back.
+     * Restores a single package: installs APK, clears data, restores CE/DE/external archives,
+     * and reapplies granted runtime permissions.
      */
     void doPackageRestore(BackupPackage p) {
         println "restoring apk ${p.packageName} ..."
-        File tmp = new File(tempDir)
-        // Extract APKs from the backup tarball to a temporary directory
-        List<String> extractedApks = decompress(p.localAppPath, tmp, ".*.apk")
-        List<File> apks = new ArrayList<File>()
-        for (String apk : extractedApks) {
-            apks.add(new File(tmp, apk))
-        }
-        if (apks.isEmpty()) {
-            println "No APK found in ${p.localAppPath}"
-            return
-        }
-        // Install the extracted APKs
-        List<String> installOptions = ["-t", "--user", "${userId}"]
-        if (p.installer && p.installer != "null") {
-            installOptions.add("-i")
-            installOptions.add(p.installer)
-        }
-        commander.installApks(apks, true, installOptions)
-        // Cleanup temporary APK files
-        for (File apk : apks) {
-            apk.delete()
+        File baseTmp = new File(tempDir)
+        baseTmp.mkdirs()
+        File appTmpDir = new File(baseTmp, "apkinstaller_${p.packageName}_${System.nanoTime()}")
+        appTmpDir.mkdirs()
+        try {
+            // Extract APKs from the backup tarball to an isolated per-app temporary directory
+            List<String> extractedApks = decompress(p.localAppPath, appTmpDir, ".*\\.apk")
+            List<File> apks = new ArrayList<File>()
+            for (String apk : extractedApks) {
+                apks.add(new File(appTmpDir, apk))
+            }
+            if (apks.isEmpty()) {
+                println "No APK found in ${p.localAppPath}"
+                return
+            }
+            // Install the extracted APKs (-d allows version downgrade)
+            List<String> installOptions = ["-t", "-d", "--user", "${userId}"]
+            if (p.installer && p.installer != "null") {
+                installOptions.add("-i")
+                installOptions.add(p.installer)
+            }
+            try {
+                commander.installApks(apks, true, installOptions)
+            } catch (Exception e) {
+                println "ERROR: Failed to install ${p.packageName}: ${e.message}"
+                p.successful = false
+                return
+            }
+        } finally {
+            appTmpDir.deleteDir()
         }
 
         updatePackageWithDataFromDevice(p)
         if (!p.dataDirectoryOnDevice) {
             p.dataDirectoryOnDevice = (userId == 0) ? "/data/data/${p.packageName}" : "/data/user/${userId}/${p.packageName}"
+        }
+        if (!p.deDataDirectoryOnDevice) {
+            p.deDataDirectoryOnDevice = "/data/user_de/${userId}/${p.packageName}"
+        }
+        if (!p.extDataDirectoryOnDevice) {
+            p.extDataDirectoryOnDevice = "/data/media/${userId}/Android/data/${p.packageName}"
         }
 
         // Explicitly set installer package if provided (sometimes -i flag during install is ignored)
@@ -263,41 +300,105 @@ class RestoreHandler extends BackupRestoreHandler {
 
         if (!id) {
             println "${p.packageName} is still not installed or data dir ${p.dataDirectoryOnDevice} not created"
-        } else {
-            File f = new File(p.localDataPath)
-            if (f.exists()) {
-                println "restoring data to ${p.dataDirectoryOnDevice} (APP User id is ${id}) ..."
-                commander.execAsRoot("am force-stop --user ${userId} ${p.packageName}")
-                ByteArrayOutputStream baos = new ByteArrayOutputStream()
-                DeviceManager mgr = new DeviceManager()
-                DeviceMonitorMultiplexer allocationMonitor = new DeviceMonitorMultiplexer()
-                NativeDeviceStateMonitor stateMonitor = new NativeDeviceStateMonitor(mgr, commander.device, false)
-                NativeDevice nd = new NativeDevice(commander.device, stateMonitor, allocationMonitor)
-                // Stream local data archive into 'tar' on the device (excluding ./lib symlink)
-                nd.executeShellV2Command(getRootWrappedCommand("${ADBCommander.BB} tar -xzpf - -C ${p.dataDirectoryOnDevice} --exclude=./lib --exclude=lib . 2>/dev/null || true").toString(), f, baos, 5, TimeUnit.MINUTES, 1)
+            p.successful = false
+            return
+        }
+
+        String cacheId = "${id}_cache"
+        boolean hasCacheGid = (commander.execAsRootForResult("id ${cacheId} >/dev/null 2>&1 && echo exists || true").trim() == "exists")
+        String dataExcludes = APP_DATA_EXCLUDES.join(" ")
+        String extExcludes = EXT_DATA_EXCLUDES.join(" ")
+
+        DeviceManager mgr = new DeviceManager()
+        DeviceMonitorMultiplexer allocationMonitor = new DeviceMonitorMultiplexer()
+        NativeDeviceStateMonitor stateMonitor = new NativeDeviceStateMonitor(mgr, commander.device, false)
+        NativeDevice nd = new NativeDevice(commander.device, stateMonitor, allocationMonitor)
+
+        File f = new File(p.localDataPath)
+        if (f.exists()) {
+            println "restoring CE data to ${p.dataDirectoryOnDevice} (APP User id is ${id}) ..."
+            commander.execAsRoot("am force-stop --user ${userId} ${p.packageName}")
+            ByteArrayOutputStream baos = new ByteArrayOutputStream()
+            try {
+                // Stream local CE data archive into 'tar' on the device (excluding ./lib, caches, and OAT/CompactDex)
+                nd.executeShellV2Command(getRootWrappedCommand("${ADBCommander.BB} tar -xzpf - -C ${p.dataDirectoryOnDevice} ${dataExcludes} 2>&1 || true").toString(), f, baos, 5, TimeUnit.MINUTES, 1)
                 baos.flush()
+                String tarOut = baos.toString().trim()
+                if (tarOut) println tarOut
                 println "... finished"
+            } finally {
                 baos.close()
+            }
 
-                // Surgical chown: Main User/Group
-                commander.execAsRoot("chown -R ${id}:${id} ${p.dataDirectoryOnDevice}")
+            // Surgical chown: Main User/Group
+            commander.execAsRoot("chown -R ${id}:${id} ${p.dataDirectoryOnDevice}")
 
-                // Surgical chown: Cache Group (if exists)
-                String cacheId = "${id}_cache"
-                String cacheIdCheck = commander.execAsRootForResult("id ${cacheId} >/dev/null 2>&1 && echo exists || true").trim()
-                if (cacheIdCheck == "exists") {
-                    println "Applying cache group ${cacheId} to cache directories"
-                    commander.execAsRoot("chown -R ${id}:${cacheId} ${p.dataDirectoryOnDevice}/cache 2>/dev/null || true")
-                    commander.execAsRoot("chown -R ${id}:${cacheId} ${p.dataDirectoryOnDevice}/code_cache 2>/dev/null || true")
-                }
+            // Surgical chown: Cache Group (if exists)
+            if (hasCacheGid) {
+                println "Applying cache group ${cacheId} to cache directories"
+                commander.execAsRoot("chown -R ${id}:${cacheId} ${p.dataDirectoryOnDevice}/cache 2>/dev/null || true")
+                commander.execAsRoot("chown -R ${id}:${cacheId} ${p.dataDirectoryOnDevice}/code_cache 2>/dev/null || true")
+            }
 
-                // Force restorecon to update SELinux labels (including MCS categories for Work Profiles)
-                commander.execAsRoot("restorecon -FRDv ${p.dataDirectoryOnDevice}")
-                commander.execAsRoot("am force-stop --user ${userId} ${p.packageName}")
-            } else {
-                println "No data package found for ${p.packageName}"
+            // Force restorecon to update SELinux labels (including MCS categories for Work Profiles)
+            commander.execAsRoot("restorecon -FRDv ${p.dataDirectoryOnDevice}")
+        } else {
+            println "No CE data package found for ${p.packageName}"
+        }
+
+        // Restore DE data (/data/user_de/<userId>/<pkg>) if present
+        File fDe = p.localDeDataPath ? new File(p.localDeDataPath) : null
+        if (fDe != null && fDe.exists()) {
+            println "restoring DE data to ${p.deDataDirectoryOnDevice} ..."
+            commander.execAsRoot("mkdir -p ${p.deDataDirectoryOnDevice} 2>/dev/null || true")
+            ByteArrayOutputStream baosDe = new ByteArrayOutputStream()
+            try {
+                nd.executeShellV2Command(getRootWrappedCommand("${ADBCommander.BB} tar -xzpf - -C ${p.deDataDirectoryOnDevice} ${dataExcludes} 2>&1 || true").toString(), fDe, baosDe, 5, TimeUnit.MINUTES, 1)
+                baosDe.flush()
+                String tarOut = baosDe.toString().trim()
+                if (tarOut) println tarOut
+            } finally {
+                baosDe.close()
+            }
+            commander.execAsRoot("chown -R ${id}:${id} ${p.deDataDirectoryOnDevice}")
+            if (hasCacheGid) {
+                commander.execAsRoot("chown -R ${id}:${cacheId} ${p.deDataDirectoryOnDevice}/cache 2>/dev/null || true")
+                commander.execAsRoot("chown -R ${id}:${cacheId} ${p.deDataDirectoryOnDevice}/code_cache 2>/dev/null || true")
+            }
+            commander.execAsRoot("restorecon -FRDv ${p.deDataDirectoryOnDevice}")
+        }
+
+        // Restore external app data (/data/media/<userId>/Android/data/<pkg>) if present
+        File fExt = p.localExtDataPath ? new File(p.localExtDataPath) : null
+        if (fExt != null && fExt.exists()) {
+            println "restoring external data to ${p.extDataDirectoryOnDevice} ..."
+            commander.execAsRoot("mkdir -p ${p.extDataDirectoryOnDevice} 2>/dev/null || true")
+            ByteArrayOutputStream baosExt = new ByteArrayOutputStream()
+            try {
+                nd.executeShellV2Command(getRootWrappedCommand("${ADBCommander.BB} tar -xzpf - -C ${p.extDataDirectoryOnDevice} ${extExcludes} 2>&1 || true").toString(), fExt, baosExt, 10, TimeUnit.MINUTES, 1)
+                baosExt.flush()
+                String tarOut = baosExt.toString().trim()
+                if (tarOut) println tarOut
+            } finally {
+                baosExt.close()
+            }
+            String chownRes = commander.execAsRootForResult("chown -R ${id}:ext_data_rw ${p.extDataDirectoryOnDevice} 2>/dev/null && echo ok || true").trim()
+            if (chownRes != "ok") {
+                commander.execAsRoot("chown -R media_rw:media_rw ${p.extDataDirectoryOnDevice} 2>/dev/null || true")
+            }
+            commander.execAsRoot("restorecon -FRDv ${p.extDataDirectoryOnDevice} 2>/dev/null || true")
+        }
+
+        // Reapply granted runtime permissions if captured in permissions.txt
+        if (p.runtimePermissions && !p.runtimePermissions.isEmpty()) {
+            println "Restoring ${p.runtimePermissions.size()} runtime permissions for ${p.packageName} ..."
+            for (String perm : p.runtimePermissions) {
+                commander.execAsRoot("pm grant --user ${userId} ${p.packageName} ${perm} 2>/dev/null || true")
             }
         }
+
+        commander.execAsRoot("am force-stop --user ${userId} ${p.packageName}")
+        p.successful = true
     }
 
     /**

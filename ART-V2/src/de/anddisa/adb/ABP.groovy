@@ -158,6 +158,7 @@ class ABP {
                 BackupHandler bh = new BackupHandler(adbc)
                 bh.userId = userId
                 bh.graceful = effectiveGraceful
+                bh.includeExternalData = line.hasOption("external-data")
                 if (rateLimitVal != null) {
                     bh.rateLimit = rateLimitVal
                 } else {

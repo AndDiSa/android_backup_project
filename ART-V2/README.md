@@ -4,7 +4,8 @@ ART-V2 is a Groovy-based implementation of the Android Backup Project, providing
 
 ## Features
 
-* **Application Backup/Restore**: Back up APKs and data directories for user and system apps.
+* **Application Backup/Restore**: Back up APKs, CE data (`/data/data` or `/data/user/<id>`), DE data (`/data/user_de/<id>`), optional external app data (`/sdcard/Android/data/<pkg>`), installer attribution (`installers.txt`), and granted runtime permissions (`permissions.txt`) for user and system apps.
+* **Cross-Version Safety**: Automatically excludes caches and compiled ART/OAT files (`cache`, `code_cache`, `app_pccache*`, WebView caches, `*/oat`, `*.odex`, `*.vdex`, `*.art`) on both backup and restore to avoid crashes across Android major-version upgrades.
 * **Partition Images**: Create and restore raw partition images via `dd`.
 * **Multi-User Support**: Robust support for Android users and Work Profiles (e.g., Island).
 * **Dynamic Root Detection**: Automatically detects the working `su` variant on the device.
@@ -64,6 +65,7 @@ java -jar build/libs/ART-V2.jar -r -a -bd ./backup_dir
 * `-nrl, --no-rate-limit`: Disable transfer rate limit.
 * `-u, --user <id|name>`: Specify target user or profile name.
 * `-sa, --system-apps`: Include system apps.
+* `-ed, --external-data`: Include external app data (`/sdcard/Android/data/<pkg>`) during app backup (restored automatically if present).
 * `-bd, --baseDir <dir>`: Base directory for storage.
 * `-cs, --createSubfolder`: Auto-generate directory name based on device info.
 

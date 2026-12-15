@@ -21,6 +21,7 @@ class BackupRestoreHandler {
     List<BackupPackage> packages = []
     int userId = 0
     boolean graceful = true
+    boolean includeExternalData = false
     String rateLimit = "40m"
 
     static final String[] DATA_EXCLUDES = [
@@ -42,9 +43,40 @@ class BackupRestoreHandler {
         "--exclude='*/spblob*'",
         "--exclude='*/spblob'",
         "--exclude='./vendor/var/run'",
+        "--exclude='./dalvik-cache'",
+        "--exclude='./system/package_cache'",
         "--exclude='./anr'",
         "--exclude='./tombstones'",
         "--exclude='./lost+found'"
+    ]
+
+    static final String[] APP_APK_EXCLUDES = [
+        "--exclude='./oat'",
+        "--exclude='./lib'"
+    ]
+
+    static final String[] APP_DATA_EXCLUDES = [
+        "--exclude='./lib'",
+        "--exclude='lib'",
+        "--exclude='./cache'",
+        "--exclude='cache'",
+        "--exclude='./code_cache'",
+        "--exclude='code_cache'",
+        "--exclude='./app_pccache*'",
+        "--exclude='app_pccache*'",
+        "--exclude='./app_webview/*Cache*'",
+        "--exclude='./app_webview/Default/*Cache*'",
+        "--exclude='*/oat'",
+        "--exclude='*.odex'",
+        "--exclude='*.vdex'",
+        "--exclude='*.art'"
+    ]
+
+    static final String[] EXT_DATA_EXCLUDES = [
+        "--exclude='./cache'",
+        "--exclude='cache'",
+        "--exclude='./files/cache'",
+        "--exclude='./files/Cache'"
     ]
 
     static Options createCommandLineOptions() {
@@ -80,6 +112,12 @@ class BackupRestoreHandler {
         options.addOption(Option.builder("sa")
                 .longOpt("system-apps")
                 .desc("Include system apps in backup/list")
+                .required(false)
+                .build())
+
+        options.addOption(Option.builder("ed")
+                .longOpt("external-data")
+                .desc("Include external app data (/sdcard/Android/data/<pkg>) during app backup")
                 .required(false)
                 .build())
 
@@ -211,12 +249,14 @@ class BackupRestoreHandler {
                     if (!parent.exists()) {
                         parent.mkdirs()
                     }
-                    IOUtils.copy(fin, new FileOutputStream(curfile))
+                    curfile.withOutputStream { os ->
+                        IOUtils.copy(fin, os)
+                    }
                     extractedFiles.add(entry.getName())
                 }
             }
         } catch (Exception e) {
-
+            println "Error decompressing ${tarFileName}: ${e.message}"
         } finally {
             if (fin != null) {
                 try {
@@ -266,6 +306,8 @@ class BackupRestoreHandler {
             } else {
                 bp.dataDirectoryOnDevice = "/data/user/${userId}/" + bp.packageName
             }
+            bp.deDataDirectoryOnDevice = "/data/user_de/${userId}/" + bp.packageName
+            bp.extDataDirectoryOnDevice = "/data/media/${userId}/Android/data/" + bp.packageName
             bp.selected = true // Default to true if they came back from pm list packages
             bp.successful = false
             bp.installer = installers[bp.packageName]

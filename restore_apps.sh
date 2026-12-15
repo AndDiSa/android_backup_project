@@ -82,24 +82,38 @@ else
 fi
 
 echo "## Installing apps"
+overall_error=0
 for appPackage in $APPS
 do
     [[ ! -f "$appPackage" ]] && continue
 
     echo "--- Restoring: $appPackage ---"
 
-    # Extract APKs to local temp
-    tar xvfz "$appPackage" -C "$LOCAL_TEMP" --wildcards "*.apk" | sed 's/\.\///'
+    temp_dir=$(mktemp -d -p "$LOCAL_TEMP" apkinstaller-XXXXXX)
 
-    # Find all extracted APKs
-    mapfile -t EXTRACTED_APKS < <(find "$LOCAL_TEMP" -maxdepth 1 -name "*.apk")
-
-    if [ ${#EXTRACTED_APKS[@]} -eq 0 ]; then
-        echo "No APK found in $appPackage"
+    # Extract archive and locate APKs portably (works on both GNU and BSD tar)
+    if ! tar xzf "$appPackage" -C "$temp_dir" 2>/dev/null; then
+        echo "Error: Failed to extract $appPackage"
+        rm -rf "$temp_dir"
+        overall_error=1
         continue
     fi
 
-    appPrefix=$(echo "$appPackage" | sed 's/app_//' | sed 's/\.tar\.gz//')
+    # Find all extracted APKs
+    EXTRACTED_APKS=()
+    while IFS= read -r -d '' apk_file; do
+        EXTRACTED_APKS+=("$apk_file")
+    done < <(find "$temp_dir" -type f -name "*.apk" -print0)
+
+    if [ ${#EXTRACTED_APKS[@]} -eq 0 ]; then
+        echo "No APK found in $appPackage"
+        rm -rf "$temp_dir"
+        continue
+    fi
+
+    pkgFile="$(basename "$appPackage")"
+    appPrefix="${pkgFile#app_}"
+    appPrefix="${appPrefix%.tar.gz}"
     echo "Package Name: $appPrefix"
 
     echo "Installing ${EXTRACTED_APKS[*]}"
@@ -112,18 +126,36 @@ do
         installer_flag="-i $installer"
     fi
 
-    # install-multiple handles one or more APKs
-    $A install-multiple --user $USER_ID $installer_flag -r -t "${EXTRACTED_APKS[@]}"
+    # install-multiple handles one or more APKs (-d allows version downgrade)
+    if ! $A install-multiple --user $USER_ID $installer_flag -r -t -d "${EXTRACTED_APKS[@]}"; then
+        echo "Error: Failed to install $appPrefix"
+        rm -rf "$temp_dir"
+        overall_error=1
+        continue
+    fi
     setInstaller "$appPrefix" "$installer"
-    rm -f "$LOCAL_TEMP"/*.apk
+    rm -rf "$temp_dir"
 
-    dataPackage=$(echo "$appPackage" | sed 's/app_/data_/')
-    restorePackageData "$appPrefix" "$dataPackage" || continue
+    pkgDir="$(dirname "$appPackage")"
+    dataPackage="${pkgDir}/data_${appPrefix}.tar.gz"
+    dataDePackage="${pkgDir}/data_de_${appPrefix}.tar.gz"
+    extDataPackage="${pkgDir}/extdata_${appPrefix}.tar.gz"
+    if ! restorePackageData "$appPrefix" "$dataPackage" "$dataDePackage" "$extDataPackage"; then
+        overall_error=1
+        continue
+    fi
 done
 
 echo "Finalizing permissions for the entire user data root..."
 systemDataDir=$(getSystemDataDir)
-$AS "restorecon -FRDv $systemDataDir"
+systemDeDataDir=$(getSystemDeDataDir)
+$AS "restorecon -FRDv $systemDataDir $systemDeDataDir"
 
 popd > /dev/null
+
+if [ $overall_error -ne 0 ]; then
+    echo "Restore completed with some errors."
+    exit 1
+fi
+exit 0
 

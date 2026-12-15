@@ -13,10 +13,15 @@ set -o pipefail
 trap cleanup EXIT
 
 SYSTEM_APPS=0
+EXTERNAL_DATA=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --system-apps)
             SYSTEM_APPS=1
+            shift
+            ;;
+        --external-data)
+            EXTERNAL_DATA=1
             shift
             ;;
         --user)
@@ -25,6 +30,10 @@ while [[ $# -gt 0 ]]; do
             shift
             resolveUserId "$1"
             shift
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--system-apps] [--external-data] [--user <ID|Name>]"
+            exit 0
             ;;
         *)
             break
@@ -64,6 +73,11 @@ $A shell "pm list packages --user $USER_ID -i ${PM_FLAGS/-f/}" | tr -d '\r' > "i
 PACKAGES=$($A shell "pm list packages --user $USER_ID $PM_FLAGS" | tr -d '\r')
 
 echo "## Pull apps"
+: > "permissions.txt"
+
+systemDataDir=$(getSystemDataDir)
+systemDeDataDir=$(getSystemDeDataDir)
+extAppDataDir=$(getExternalAppDataDir)
 
 # Use a separate file descriptor (3) for the loop input.
 # This prevents 'adb shell' inside the loop from consuming the list of packages from stdin.
@@ -74,18 +88,32 @@ while IFS= read -r line <&3; do
     appPath=$(echo "$clean_line" | rev | cut -d "=" -f2- | rev)
     dataDir=$(echo "$clean_line" | rev | cut -d "=" -f1 | rev)
     appDir="${appPath%/*}"
-    systemDataDir=$(getSystemDataDir)
 
     echo "--- Processing: $dataDir ---"
     # 1. Gracefully terminate the app to commit databases to disk
     $AS "am force-stop --user $USER_ID $dataDir"
 
-    echo "Backing up APK..."
-    { $AS "$BB tar -cz -C \"$appDir\" . 2>/dev/null" || [[ $? -eq 1 ]]; } | pv -trab > "app_${dataDir}.tar.gz"
-    echo "Backing up Data..."
-    { $AS "$BB tar -cz -C \"$systemDataDir/$dataDir\" --exclude='./lib' . 2>/dev/null" || [[ $? -eq 1 ]]; } | pv -trab > "data_${dataDir}.tar.gz"
+    # 2. Capture granted runtime permissions for this package
+    dumpPackagePermissions "$dataDir" "permissions.txt"
 
-done 3< <(echo "$PACKAGES" | tr " " "\n")
+    echo "Backing up APK..."
+    { $AS "$BB tar -cz -C \"$appDir\" ${APP_APK_EXCLUDES[*]} . 2>/dev/null" || [[ $? -eq 1 ]]; } | pv -trab > "app_${dataDir}.tar.gz"
+    echo "Backing up CE Data..."
+    { $AS "$BB tar -cz -C \"$systemDataDir/$dataDir\" ${APP_DATA_EXCLUDES[*]} . 2>/dev/null" || [[ $? -eq 1 ]]; } | pv -trab > "data_${dataDir}.tar.gz"
+
+    if $AS "[ -d \"$systemDeDataDir/$dataDir\" ] && [ -n \"\$($BB ls -A \"$systemDeDataDir/$dataDir\" 2>/dev/null)\" ]" 2>/dev/null; then
+        echo "Backing up DE Data..."
+        { $AS "$BB tar -cz -C \"$systemDeDataDir/$dataDir\" ${APP_DATA_EXCLUDES[*]} . 2>/dev/null" || [[ $? -eq 1 ]]; } | pv -trab > "data_de_${dataDir}.tar.gz"
+    fi
+
+    if [[ "$EXTERNAL_DATA" == "1" ]]; then
+        if $AS "[ -d \"$extAppDataDir/$dataDir\" ] && [ -n \"\$($BB ls -A \"$extAppDataDir/$dataDir\" 2>/dev/null)\" ]" 2>/dev/null; then
+            echo "Backing up External Data..."
+            { $AS "$BB tar -cz -C \"$extAppDataDir/$dataDir\" ${EXT_DATA_EXCLUDES[*]} . 2>/dev/null" || [[ $? -eq 1 ]]; } | pv -trab > "extdata_${dataDir}.tar.gz"
+        fi
+    fi
+
+done 3< <(printf '%s\n' "$PACKAGES")
 
 cleanup
 

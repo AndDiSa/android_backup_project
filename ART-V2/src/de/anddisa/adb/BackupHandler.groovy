@@ -134,43 +134,135 @@ class BackupHandler extends BackupRestoreHandler {
             }
         }
         println "starting backup ..."
+        File permsFile = new File(localBackupDirectory, "permissions.txt")
+        permsFile.text = ""
         for (BackupPackage p : packages) {
             if (p.selected) {
-                doPackageBackup(p)
+                doPackageBackup(p, permsFile)
             }
         }
         println "... backup finished"
     }
 
     /**
-     * Backs up a single package by creating tar archives of its APK and data directories.
+     * Extracts granted runtime permissions for a package and user from dumpsys package.
      */
-    void doPackageBackup(BackupPackage p) {
+    List<String> getGrantedRuntimePermissions(String packageName) {
+        List<String> granted = []
+        String output = commander.execAsRootForResult("dumpsys package ${packageName}") ?: ""
+        boolean inUser = false
+        boolean inRuntime = false
+        String userPrefix = "User ${userId}:"
+        output.split("\\r?\\n").each { rawLine ->
+            String trimmed = rawLine.trim()
+            if (trimmed.startsWith(userPrefix)) {
+                inUser = true
+                inRuntime = false
+                return
+            }
+            if (inUser && trimmed ==~ /^User \d+:.*/) {
+                inUser = false
+                inRuntime = false
+                return
+            }
+            if (inUser && trimmed == "runtime permissions:") {
+                inRuntime = true
+                return
+            }
+            if (inRuntime) {
+                def m = (rawLine =~ /^\s+([a-zA-Z0-9_.-]+):\s+granted=(true|false)/)
+                if (m.find()) {
+                    if (m.group(2) == "true") {
+                        granted.add(m.group(1))
+                    }
+                } else {
+                    inRuntime = false
+                }
+            }
+        }
+        return granted
+    }
+
+    /**
+     * Backs up a single package by creating tar archives of its APK, CE data, DE data,
+     * and optionally external app data, plus recording granted runtime permissions.
+     */
+    void doPackageBackup(BackupPackage p, File permsFile = null) {
         println "--- Processing: ${p.packageName} ---"
+        p.successful = true
         // 1. Gracefully terminate the app to commit databases to disk
         commander.execAsRoot("am force-stop --user ${userId} ${p.packageName}")
 
-        // Backup APK
-        FileReceiver frApp = new FileReceiver(localBackupDirectory + "app_${p.packageName}.tar.gz")
-        commander.execAsRootForResult("${ADBCommander.BB} tar -cz -C \"${p.appDirectoryOnDevice}\" . 2>/dev/null", frApp, 15, TimeUnit.MINUTES)
+        // 2. Record granted runtime permissions
+        if (permsFile != null) {
+            List<String> perms = getGrantedRuntimePermissions(p.packageName)
+            if (!perms.isEmpty()) {
+                permsFile.withWriterAppend { writer ->
+                    perms.each { perm ->
+                        writer.writeLine("package:${p.packageName} permission:${perm}")
+                    }
+                }
+            }
+        }
+
+        String apkExcludes = APP_APK_EXCLUDES.join(" ")
+        String dataExcludes = APP_DATA_EXCLUDES.join(" ")
+        String extExcludes = EXT_DATA_EXCLUDES.join(" ")
+
+        // Backup APK (excluding stale OAT/lib regenerated on install)
+        FileReceiver frApp = new FileReceiver(new File(localBackupDirectory, "app_${p.packageName}.tar.gz").path)
+        commander.execAsRootForResult("${ADBCommander.BB} tar -cz -C \"${p.appDirectoryOnDevice}\" ${apkExcludes} . 2>/dev/null", frApp, 15, TimeUnit.MINUTES)
         frApp.flush()
         if (frApp.isCancelled()) {
             p.successful &= false
-            println "error while transferring file"
+            println "error while transferring app file"
         } else {
             p.successful &= true
             println "app package transfer successful"
         }
-        // Backup Data (excluding ./lib symlink to avoid overwriting native library path on restore)
-        FileReceiver frData = new FileReceiver(localBackupDirectory + "data_${p.packageName}.tar.gz")
-        commander.execAsRootForResult("${ADBCommander.BB} tar -cz -C \"${p.dataDirectoryOnDevice}\" --exclude='./lib' . 2>/dev/null", frData, 15, TimeUnit.MINUTES)
+
+        // Backup CE Data (excluding ./lib, caches, and compiled OAT/CompactDex files)
+        FileReceiver frData = new FileReceiver(new File(localBackupDirectory, "data_${p.packageName}.tar.gz").path)
+        commander.execAsRootForResult("${ADBCommander.BB} tar -cz -C \"${p.dataDirectoryOnDevice}\" ${dataExcludes} . 2>/dev/null", frData, 15, TimeUnit.MINUTES)
         frData.flush()
         if (frData.isCancelled()) {
             p.successful &= false
-            println "error while transferring file"
+            println "error while transferring CE data file"
         } else {
             p.successful &= true
-            println "data package transfer successful"
+            println "CE data package transfer successful"
+        }
+
+        // Backup DE Data (/data/user_de/<userId>/<pkg>) if present and non-empty
+        String deDir = p.deDataDirectoryOnDevice ?: "/data/user_de/${userId}/${p.packageName}"
+        String hasDe = commander.execAsRootForResult("[ -d \"${deDir}\" ] && [ -n \"\$(${ADBCommander.BB} ls -A \"${deDir}\" 2>/dev/null)\" ] && echo yes || true").trim()
+        if (hasDe == "yes") {
+            FileReceiver frDe = new FileReceiver(new File(localBackupDirectory, "data_de_${p.packageName}.tar.gz").path)
+            commander.execAsRootForResult("${ADBCommander.BB} tar -cz -C \"${deDir}\" ${dataExcludes} . 2>/dev/null", frDe, 15, TimeUnit.MINUTES)
+            frDe.flush()
+            if (frDe.isCancelled()) {
+                p.successful &= false
+                println "error while transferring DE data file"
+            } else {
+                println "DE data package transfer successful"
+            }
+        }
+
+        // Optionally backup External App Data (/data/media/<userId>/Android/data/<pkg>)
+        if (includeExternalData) {
+            String extDir = p.extDataDirectoryOnDevice ?: "/data/media/${userId}/Android/data/${p.packageName}"
+            String hasExt = commander.execAsRootForResult("[ -d \"${extDir}\" ] && [ -n \"\$(${ADBCommander.BB} ls -A \"${extDir}\" 2>/dev/null)\" ] && echo yes || true").trim()
+            if (hasExt == "yes") {
+                FileReceiver frExt = new FileReceiver(new File(localBackupDirectory, "extdata_${p.packageName}.tar.gz").path)
+                commander.execAsRootForResult("${ADBCommander.BB} tar -cz -C \"${extDir}\" ${extExcludes} . 2>/dev/null", frExt, 15, TimeUnit.MINUTES)
+                frExt.flush()
+                if (frExt.isCancelled()) {
+                    p.successful &= false
+                    println "error while transferring external data file"
+                } else {
+                    println "external data package transfer successful"
+                }
+            }
         }
     }
 

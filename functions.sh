@@ -41,9 +41,43 @@ DATA_EXCLUDES=(
     "--exclude='*/spblob*'"
     "--exclude='*/spblob'"
     "--exclude='./vendor/var/run'"
+    "--exclude='./dalvik-cache'"
+    "--exclude='./system/package_cache'"
     "--exclude='./anr'"
     "--exclude='./tombstones'"
     "--exclude='./lost+found'"
+)
+
+# Exclusions for APK directory backup (skip compiled OAT and extracted native libs regenerated on install)
+APP_APK_EXCLUDES=(
+    "--exclude='./oat'"
+    "--exclude='./lib'"
+)
+
+# Exclusions for per-app CE/DE data backup & restore to avoid stale ART/CompactDex/cache crashes across Android upgrades
+APP_DATA_EXCLUDES=(
+    "--exclude='./lib'"
+    "--exclude='lib'"
+    "--exclude='./cache'"
+    "--exclude='cache'"
+    "--exclude='./code_cache'"
+    "--exclude='code_cache'"
+    "--exclude='./app_pccache*'"
+    "--exclude='app_pccache*'"
+    "--exclude='./app_webview/*Cache*'"
+    "--exclude='./app_webview/Default/*Cache*'"
+    "--exclude='*/oat'"
+    "--exclude='*.odex'"
+    "--exclude='*.vdex'"
+    "--exclude='*.art'"
+)
+
+# Exclusions for per-app external storage (/sdcard/Android/data/<pkg>)
+EXT_DATA_EXCLUDES=(
+    "--exclude='./cache'"
+    "--exclude='cache'"
+    "--exclude='./files/cache'"
+    "--exclude='./files/Cache'"
 )
 
 function getRateLimitPvFlag()
@@ -251,6 +285,57 @@ function getSystemDataDir()
     fi
 }
 
+function getSystemDeDataDir()
+{
+    echo "/data/user_de/$USER_ID"
+}
+
+function getExternalAppDataDir()
+{
+    echo "/data/media/$USER_ID/Android/data"
+}
+
+function dumpPackagePermissions()
+{
+    local pkg="$1"
+    local out_file="${2:-permissions.txt}"
+    $AS "dumpsys package $pkg" 2>/dev/null | tr -d '\r' | awk -v uid="$USER_ID" -v pkg="$pkg" '
+        $0 ~ ("^[[:space:]]*User " uid ":") { in_user=1; in_rt=0; next }
+        in_user && /^[[:space:]]*User [0-9]+:/ { in_user=0; in_rt=0 }
+        in_user && /^[[:space:]]*runtime permissions:/ { in_rt=1; next }
+        in_rt {
+            if ($0 ~ /^[[:space:]]+[a-zA-Z0-9_.-]+:[[:space:]]+granted=true/) {
+                sub(/^[[:space:]]+/, "", $0)
+                sub(/:.*/, "", $0)
+                print "package:" pkg " permission:" $0
+            } else if ($0 !~ /^[[:space:]]+[a-zA-Z0-9_.-]+:[[:space:]]+granted=/) {
+                in_rt=0
+            }
+        }
+    ' >> "$out_file" || true
+}
+
+function restorePackagePermissions()
+{
+    local pkg="$1"
+    local perms_file="permissions.txt"
+    if [[ ! -f "$perms_file" && -n "$DIR" && -f "$DIR/permissions.txt" ]]; then
+        perms_file="$DIR/permissions.txt"
+    fi
+    [[ ! -f "$perms_file" ]] && return 0
+
+    local perms
+    perms=$(grep "^package:${pkg} permission:" "$perms_file" | sed 's/.*permission://' | tr -d '\r ' || true)
+    if [[ -n "$perms" ]]; then
+        echo "Restoring runtime permissions for $pkg..."
+        local perm
+        while IFS= read -r perm; do
+            [[ -z "$perm" ]] && continue
+            $AS "pm grant --user $USER_ID $pkg $perm" 2>/dev/null || true
+        done <<< "$perms"
+    fi
+}
+
 function getInstaller()
 {
     local pkg="$1"
@@ -297,9 +382,15 @@ function restorePackageData()
 {
     local appPrefix="$1"
     local dataPackage="$2"
+    local dataDePackage="${3:-data_de_${appPrefix}.tar.gz}"
+    local extDataPackage="${4:-extdata_${appPrefix}.tar.gz}"
     local dataDir="$appPrefix"
     local systemDataDir
     systemDataDir=$(getSystemDataDir)
+    local systemDeDataDir
+    systemDeDataDir=$(getSystemDeDataDir)
+    local extAppDataDir
+    extAppDataDir=$(getExternalAppDataDir)
 
     echo "## Now installing app data"
     $AS "am force-stop --user $USER_ID $appPrefix" 2>/dev/null || :
@@ -321,37 +412,66 @@ function restorePackageData()
 
     echo "APP User id is $ID"
 
+    local pv_flags="-trab"
+    local rl_flag
+    rl_flag=$(getRateLimitPvFlag)
+    [[ -n "$rl_flag" ]] && pv_flags="$pv_flags $rl_flag"
+
+    local CACHE_ID="${ID}_cache"
+    local has_cache_gid=false
+    if $AS "id $CACHE_ID" >/dev/null 2>&1; then
+        has_cache_gid=true
+    fi
+
     if [[ -f "$dataPackage" ]]; then
-        echo "Restoring data from $dataPackage"
+        echo "Restoring CE data from $dataPackage"
         # Ensure app has not restarted via background receiver before extracting data
         $AS "am force-stop --user $USER_ID $appPrefix" 2>/dev/null || :
-        # Exclude ./lib symlink so we do not overwrite the newly created native library path
-        local pv_flags="-trab"
-        local rl_flag
-        rl_flag=$(getRateLimitPvFlag)
-        [[ -n "$rl_flag" ]] && pv_flags="$pv_flags $rl_flag"
-        cat "$dataPackage" | pv $pv_flags | $AS "$BB tar -xzpf - -C $systemDataDir/$dataDir --exclude=./lib --exclude=lib || true"
+        # Exclude ./lib symlink, caches, and compiled OAT/CompactDex files
+        cat "$dataPackage" | pv $pv_flags | $AS "$BB tar -xzpf - -C $systemDataDir/$dataDir ${APP_DATA_EXCLUDES[*]} || true"
 
         # Surgical chown: Main User/Group
         $AS "chown -R $ID:$ID $systemDataDir/$dataDir"
 
         # Surgical chown: Cache Group (if exists)
-        # Android uses a special _cache suffix for cache directories to isolate them.
-        local CACHE_ID="${ID}_cache"
-        if $AS "id $CACHE_ID" >/dev/null 2>&1; then
+        if $has_cache_gid; then
             echo "Applying cache group $CACHE_ID to cache directories"
             $AS "chown -R $ID:$CACHE_ID $systemDataDir/$dataDir/cache" 2>/dev/null || :
             $AS "chown -R $ID:$CACHE_ID $systemDataDir/$dataDir/code_cache" 2>/dev/null || :
         fi
 
-        # Force restorecon to update SELinux labels.
-        # The -F and -D flags force-reset the context (including default app data contexts),
-        # ensuring the correct MCS categories (e.g. :c512,c768) are applied for work profile isolation.
+        # Force restorecon to update SELinux labels (including MCS categories for work profiles)
         $AS "restorecon -FRDv $systemDataDir/$dataDir"
-        $AS "am force-stop --user $USER_ID $appPrefix" 2>/dev/null || :
     else
-        echo "No data package found for $appPrefix"
+        echo "No CE data package found for $appPrefix"
     fi
+
+    if [[ -f "$dataDePackage" ]]; then
+        echo "Restoring DE data from $dataDePackage"
+        $AS "mkdir -p $systemDeDataDir/$dataDir" 2>/dev/null || :
+        cat "$dataDePackage" | pv $pv_flags | $AS "$BB tar -xzpf - -C $systemDeDataDir/$dataDir ${APP_DATA_EXCLUDES[*]} || true"
+        $AS "chown -R $ID:$ID $systemDeDataDir/$dataDir"
+        if $has_cache_gid; then
+            $AS "chown -R $ID:$CACHE_ID $systemDeDataDir/$dataDir/cache" 2>/dev/null || :
+            $AS "chown -R $ID:$CACHE_ID $systemDeDataDir/$dataDir/code_cache" 2>/dev/null || :
+        fi
+        $AS "restorecon -FRDv $systemDeDataDir/$dataDir"
+    fi
+
+    if [[ -f "$extDataPackage" ]]; then
+        echo "Restoring external data from $extDataPackage"
+        $AS "mkdir -p $extAppDataDir/$dataDir" 2>/dev/null || :
+        cat "$extDataPackage" | pv $pv_flags | $AS "$BB tar -xzpf - -C $extAppDataDir/$dataDir ${EXT_DATA_EXCLUDES[*]} || true"
+        if $AS "chown -R $ID:ext_data_rw $extAppDataDir/$dataDir" 2>/dev/null; then
+            :
+        else
+            $AS "chown -R media_rw:media_rw $extAppDataDir/$dataDir" 2>/dev/null || :
+        fi
+        $AS "restorecon -FRDv $extAppDataDir/$dataDir" 2>/dev/null || :
+    fi
+
+    restorePackagePermissions "$appPrefix"
+    $AS "am force-stop --user $USER_ID $appPrefix" 2>/dev/null || :
     return 0
 }
 

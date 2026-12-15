@@ -37,18 +37,27 @@ Estos scripts básicamente hacen lo que hace TiBackup, pero controlando el proce
 
 ### backup_apps.sh
 
-./backup_apps.sh [--system-apps] [--user <ID|Name>]
+`./backup_apps.sh [--system-apps] [--external-data] [--user <ID|Name>]`
 
-Este script crea una copia de seguridad de todas las aplicaciones de usuario (y del sistema) y sus datos. Los archivos de copia de seguridad se almacenarán en un directorio creado recientemente, nombrado con el dispositivo y la fecha actual.
+Este script crea una copia de seguridad de todas las aplicaciones de usuario (y opcionalmente del sistema) y sus datos:
+* APKs (`app_<pkg>.tar.gz`, excluyendo `oat/` compilado y `lib/` extraído que se regeneran al instalar)
+* Datos de aplicación con cifrado de credenciales CE (`data_<pkg>.tar.gz` de `/data/data/<pkg>` o `/data/user/<id>/<pkg>`)
+* Datos de aplicación con cifrado de dispositivo DE (`data_de_<pkg>.tar.gz` de `/data/user_de/<id>/<pkg>`, si no está vacío)
+* Datos externos de aplicación (`extdata_<pkg>.tar.gz` de `/sdcard/Android/data/<pkg>`, si se pasa `--external-data`)
+* Atribución del instalador (`installers.txt`) y permisos de ejecución concedidos (`permissions.txt`)
+
+Los artefactos compilados de ART/OAT (`*/oat`, `*.odex`, `*.vdex`, `*.art`) y cachés (`cache/`, `code_cache/`, `app_pccache*`, cachés de WebView) se excluyen automáticamente tanto en la **copia de seguridad como en la restauración** para evitar cierres inesperados entre versiones de Android (como incompatibilidades de CompactDex al migrar de Android 13 a Android 15+).
+
+Los archivos de copia de seguridad se almacenarán en un directorio recién creado, nombrado con el dispositivo, la fecha y el ID de compilación.
 
 Si se especifica `--user`, hará una copia de seguridad de las aplicaciones del perfil de usuario indicado (por ejemplo, un Perfil de Trabajo). Puedes encontrar los IDs y nombres de usuarios ejecutando `adb shell pm list users`. Los valores comunes son `0` (Usuario Principal) o `Island` (si usas la aplicación Island para perfiles de trabajo).
 
 
 ### restore_apps.sh
 
-./restore_apps.sh <directory_name> [--user <ID|Name>] [apps...]
+`./restore_apps.sh <directory_name> [--user <ID|Name>] [--rate-limit <rate>|--no-rate-limit] [apps...]`
 
-Este script restaura las aplicaciones y sus datos de una copia de seguridad previa creada por `backup_apps.sh` desde `<directory_name>`. Por defecto se restaurarán **todas** las aplicaciones y datos encontrados en el directorio indicado, o puedes especificar uno o más archivos `app_*.tar.gz` para restaurar selectivamente.
+Este script restaura las aplicaciones, sus datos CE/DE, datos externos opcionales (`extdata_*.tar.gz`, si existen), atribución de instalador y permisos en tiempo de ejecución (`permissions.txt`, si existe) de una copia de seguridad previa creada por `backup_apps.sh` desde `<directory_name>`. Por defecto se restaurarán **todas** las aplicaciones y datos encontrados en el directorio indicado, o puedes especificar uno o más archivos `app_*.tar.gz` para restaurar selectivamente. Los fallos en una aplicación individual se registran sin abortar el resto del lote y se permiten degradaciones de versión (`-d`).
 
 La bandera `--user` permite restaurar en un perfil de usuario específico. Si no se proporciona, el script intentará usar el ID/nombre de usuario guardado en los metadatos de la copia de seguridad, utilizando por defecto el Usuario 0 si no se encuentran metadatos.
 
@@ -97,7 +106,7 @@ Los dispositivos Android modernos utilizan **Cifrado Basado en Archivos (FBE)** 
 
 1. **Copias de seguridad de partición (`--image-backup`)**: Estas son copias crudas a nivel de bloques (cifrado). Debido a que las claves de cifrado están vinculadas al hardware del dispositivo (TEE/SE), una imagen de partición de `/data` **no es portátil** y solo puede restaurarse en el dispositivo exacto.
 2. **Parada del Framework (Android 14/16+)**: Detener el entorno de ejecución de Android (`stop`) puede provocar que `vold`/el kernel purgue las claves de cifrado (CE) de la memoria. Si esto ocurre, las copias de seguridad y restauraciones a nivel de archivo (`tar` de `/data` y `/data/media`) fallarán. Por ello, `--graceful` es ahora el comportamiento por defecto para las operaciones a nivel de archivo tanto en `full-backup.sh` como en `full-restore.sh`, manteniendo el framework en ejecución mientras se detienen las aplicaciones para asegurar que las claves permanezcan disponibles. Usa `--stop-runtime` (o `--no-graceful`) solo cuando desees detener explícitamente el runtime.
-3. **Directorios excluidos**: Se excluyen automáticamente directorios críticos vinculados al hardware, hashes de pantalla de bloqueo de todos los perfiles (`*/spblob*`, `*gatekeeper*`) y módulos APEX (`/data/apex`, etc.) para prevenir bloqueos de autenticación o bootloops.
+3. **Directorios excluidos**: Se excluyen automáticamente directorios críticos vinculados al hardware, hashes de pantalla de bloqueo de todos los perfiles (`*/spblob*`, `*gatekeeper*`), módulos APEX (`/data/apex`, etc.) y cachés del sistema (`/data/dalvik-cache`, `/data/system/package_cache`) para prevenir bloqueos de autenticación o bootloops.
 4. **Límite de velocidad USB (`--rate-limit`)**: En conexiones rápidas USB 3.1/3.2, transferir datos más rápido de lo que el dispositivo puede descomprimir y escribir en almacenamiento flash puede saturar la RAM y provocar que el kernel (`lmkd`) mate el proceso `adbd`. La restauración ahora utiliza por defecto `--rate-limit 40m` (40 MB/s). Usa `--no-rate-limit` para transferir sin límite.
 
 

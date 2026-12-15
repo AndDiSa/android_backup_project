@@ -89,12 +89,20 @@ do
     # Create a sub-temp directory for this specific app
     temp_dir=$(mktemp -d -p "$LOCAL_TEMP" apkinstaller-XXXXXX)
 
-    # Extract the tar file of the app into the temporary directory
-    tar xvfz "$appPackage" -C "$temp_dir" --wildcards "*.apk" > /dev/null
+    # Extract the tar file of the app into the temporary directory (portable across GNU & BSD tar)
+    if ! tar xzf "$appPackage" -C "$temp_dir" 2>/dev/null; then
+        echo "Error: Failed to extract $appPackage"
+        rm -rf "$temp_dir"
+        overall_error=1
+        continue
+    fi
 
-    # Initialize total size of APKs
-    total_size=$(find "$temp_dir" -type f -name "*.apk" -printf '%s+')
-    total_size=$(( ${total_size}0 ))
+    # Initialize total size of APKs portably (works on both Linux and macOS)
+    total_size=0
+    while IFS= read -r -d '' apk_file; do
+        apk_sz=$(wc -c < "$apk_file" | tr -d ' ')
+        total_size=$((total_size + apk_sz))
+    done < <(find "$temp_dir" -type f -name "*.apk" -print0)
 
     if [ "$total_size" -eq 0 ]; then
         echo "No APKs found in $appPackage"
@@ -102,7 +110,9 @@ do
         continue
     fi
 
-    appPrefix=$(echo "$appPackage" | sed 's/app_//' | sed 's/\.tar\.gz//')
+    pkgFile="$(basename "$appPackage")"
+    appPrefix="${pkgFile#app_}"
+    appPrefix="${appPrefix%.tar.gz}"
 
     # Identify original installer to maintain attribution
     installer=$(getInstaller "$appPrefix")
@@ -132,7 +142,7 @@ do
     # Use dedicated file descriptor 3 to prevent adb from consuming the file list from stdin.
     # This is critical when running 'adb shell' inside a loop that reads from a process substitution.
     while IFS= read -r -d '' file_path <&3; do
-        size=$(stat --format="%s" "$file_path")
+        size=$(wc -c < "$file_path" | tr -d ' ')
 
         echo "Installing APK: $file_path with expected size $size"
 
@@ -143,7 +153,7 @@ do
             break
         fi
         index=$((index + 1))
-    done 3< <(find "$temp_dir" -name "*.apk" -print0)
+    done 3< <(find "$temp_dir" -type f -name "*.apk" -print0)
 
     if [ "$error" -eq 1 ]; then
         echo "Abandoning session ${session_id} due to write errors."
@@ -166,8 +176,11 @@ do
     # Clean up the temporary directory
     rm -rf "$temp_dir"
 
-    dataPackage=$(echo "$appPackage" | sed 's/app_/data_/')
-    if ! restorePackageData "$appPrefix" "$dataPackage"; then
+    pkgDir="$(dirname "$appPackage")"
+    dataPackage="${pkgDir}/data_${appPrefix}.tar.gz"
+    dataDePackage="${pkgDir}/data_de_${appPrefix}.tar.gz"
+    extDataPackage="${pkgDir}/extdata_${appPrefix}.tar.gz"
+    if ! restorePackageData "$appPrefix" "$dataPackage" "$dataDePackage" "$extDataPackage"; then
         overall_error=1
         continue
     fi
@@ -175,7 +188,8 @@ done
 
 echo "Finalizing permissions..."
 systemDataDir=$(getSystemDataDir)
-$AS "restorecon -FRDv $systemDataDir"
+systemDeDataDir=$(getSystemDeDataDir)
+$AS "restorecon -FRDv $systemDataDir $systemDeDataDir"
 
 popd > /dev/null
 
