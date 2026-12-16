@@ -43,6 +43,12 @@ DATA_EXCLUDES=(
     "--exclude='./vendor/var/run'"
     "--exclude='./dalvik-cache'"
     "--exclude='./system/package_cache'"
+    "--exclude='*/code_cache'"
+    "--exclude='*/app_pccache*'"
+    "--exclude='*/oat'"
+    "--exclude='*.odex'"
+    "--exclude='*.vdex'"
+    "--exclude='*.art'"
     "--exclude='./anr'"
     "--exclude='./tombstones'"
     "--exclude='./lost+found'"
@@ -84,6 +90,18 @@ function getRateLimitPvFlag()
 {
     if [[ -n "$RATE_LIMIT" && "$RATE_LIMIT" != "0" && "$RATE_LIMIT" != "unlimited" && "$RATE_LIMIT" != "none" ]]; then
         echo "-L $RATE_LIMIT"
+    fi
+}
+
+function calcSha256()
+{
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$@" | cut -d ' ' -f1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$@" | cut -d ' ' -f1
+    else
+        echo "Error: Neither sha256sum nor shasum found" >&2
+        return 1
     fi
 }
 

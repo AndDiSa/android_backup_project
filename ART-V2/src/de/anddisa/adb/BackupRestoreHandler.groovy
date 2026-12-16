@@ -45,6 +45,12 @@ class BackupRestoreHandler {
         "--exclude='./vendor/var/run'",
         "--exclude='./dalvik-cache'",
         "--exclude='./system/package_cache'",
+        "--exclude='*/code_cache'",
+        "--exclude='*/app_pccache*'",
+        "--exclude='*/oat'",
+        "--exclude='*.odex'",
+        "--exclude='*.vdex'",
+        "--exclude='*.art'",
         "--exclude='./anr'",
         "--exclude='./tombstones'",
         "--exclude='./lost+found'"

@@ -14,6 +14,7 @@ media_backup=false
 image_backup=true
 extra_backup=false
 graceful=false
+RATE_LIMIT=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -85,10 +86,11 @@ checkRootType
 pushBusybox
 
 mkBackupDir
-pushd "$DIR"
+writeBackupMetadata
+pushd "$DIR" > /dev/null
 
-PARTITIONS=$($A shell "ls /dev/block/by-name/" | tr -d '\r')
-echo $PARTITIONS
+PARTITIONS=$($AS "ls /dev/block/by-name/" | tr -d '\r')
+echo "$PARTITIONS"
 
 if $graceful; then
     stopAllApps
@@ -115,7 +117,7 @@ if $image_backup; then
         device_checksum="$($AS $BB sha256sum "$PARTITION" | tr -d '\r' | cut -d ' ' -f1)"
         echo "$device_checksum"
         echo -n "  Calculate checksum locally: "
-        local_checksum="$(sha256sum "$i.img" | cut -d ' ' -f1)"
+        local_checksum="$(calcSha256 "$i.img")"
         echo "$local_checksum"
 
         if [ "$local_checksum" == "$device_checksum" ]; then
@@ -128,9 +130,5 @@ fi
 
 cleanup
 
-if ! $graceful; then
-    startRuntime
-fi
-
-popd # $DIR
+popd > /dev/null # $DIR
 

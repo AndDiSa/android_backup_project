@@ -146,7 +146,7 @@ if $image_backup; then
     device_checksum="$($AS $BB sha256sum "$PARTITION" | tr -d '\r' | cut -d ' ' -f1)"
     echo "$device_checksum"
     echo -n "  Calculate checksum locally: "
-    local_checksum="$(gzip -d < data.img.gz | sha256sum | cut -d ' ' -f1)"
+    local_checksum="$(gzip -d < data.img.gz | calcSha256)"
     echo "$local_checksum"
 
     if [ "$local_checksum" == "$device_checksum" ]; then
@@ -157,10 +157,6 @@ if $image_backup; then
 fi
 
 cleanup
-
-if ! $graceful; then
-    startRuntime
-fi
 
 popd > /dev/null
 

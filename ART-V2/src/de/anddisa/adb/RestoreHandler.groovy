@@ -128,10 +128,28 @@ class RestoreHandler extends BackupRestoreHandler {
 
     /**
      * Orchestrates restoration of multiple partition images.
+     * Stops/starts runtime only once across the whole batch.
      */
     void doImageRestore(String[] blockDeviceConfigs) {
-        if (blockDeviceConfigs != null) {
-            blockDeviceConfigs.each { doImageRestore( it ) }
+        if (blockDeviceConfigs == null || blockDeviceConfigs.length == 0) {
+            println "No partition image configurations specified."
+            return
+        }
+        println "caution: this may fail and leave your device unbootable and may even brick your device ... continue on your own risk"
+        Thread.sleep(10000)
+        if (graceful) {
+            remoteUtils.stopAllApps()
+            println "WARNING: Partition image restore requested with --graceful."
+            println "Flashing a live mounted filesystem may result in severe corruption!"
+        } else {
+            stopRuntime()
+        }
+        try {
+            blockDeviceConfigs.each { doImageRestore(it, false) }
+        } finally {
+            if (!graceful) {
+                startRuntime()
+            }
         }
     }
 
@@ -139,44 +157,51 @@ class RestoreHandler extends BackupRestoreHandler {
      * Restores a single partition image from a file to a block device using 'dd'.
      * @param blockDevice Format: "/dev/block/partition=filename.img"
      */
-    void doImageRestore(String blockDevice) {
+    void doImageRestore(String blockDevice, boolean manageRuntime = true) {
         String[] parts = blockDevice.split("=")
-        if (parts.length == 2 && parts[0].startsWith("/dev/block") && (parts[1].endsWith(".img") || parts[1].endsWith(".img.gz"))) {
-            File f = new File(parts[1])
-            if (!f.exists()) {
-                f = new File(localBackupDirectory + parts[1])
+        if (parts.length != 2 || !parts[0].startsWith("/dev/block") || !(parts[1].endsWith(".img") || parts[1].endsWith(".img.gz"))) {
+            println "Error: Invalid image restore specification '${blockDevice}'. Expected '/dev/block/...=file.img[.gz]'."
+            return
+        }
+        File f = new File(parts[1])
+        if (!f.exists()) {
+            f = new File(localBackupDirectory, parts[1])
+        }
+        if (!f.exists()) {
+            println "Error: Image file '${parts[1]}' not found (checked direct path and ${localBackupDirectory})."
+            return
+        }
+        if (manageRuntime) {
+            println "caution: this may fail and leave your device unbootable and may even brick your device ... continue on your own risk"
+            Thread.sleep(10000)
+            if (graceful) {
+                remoteUtils.stopAllApps()
+                println "WARNING: Partition image restore requested with --graceful."
+                println "Flashing a live mounted filesystem may result in severe corruption!"
+            } else {
+                stopRuntime()
             }
-            if (f.exists()) {
-                println "caution: this may fail and leave your device unbootable and may even brick your device ... continue on your own risk"
-                Thread.sleep(10000)
-                println "flashing ${f.getAbsolutePath()} to ${parts[0]}"
-                if (graceful) {
-                    remoteUtils.stopAllApps()
-                    println "WARNING: Partition image restore requested with --graceful."
-                    println "Flashing a live mounted filesystem may result in severe corruption!"
-                } else {
-                    stopRuntime()
-                }
-                ByteArrayOutputStream baos = new ByteArrayOutputStream()
-                try {
-                    // Use Tradefed's DeviceManager and NativeDevice for robust file streaming to shell
-                    DeviceManager mgr = new DeviceManager()
-                    DeviceMonitorMultiplexer allocationMonitor = new DeviceMonitorMultiplexer()
-                    NativeDeviceStateMonitor stateMonitor = new NativeDeviceStateMonitor(mgr, commander.device, false)
-                    NativeDevice nd = new NativeDevice(commander.device, stateMonitor, allocationMonitor)
-                    String ddCmd = parts[1].endsWith(".gz")
-                            ? "${ADBCommander.BB} zcat | ${ADBCommander.BB} dd of=${parts[0]} 2>/dev/null"
-                            : "${ADBCommander.BB} dd of=${parts[0]} 2>/dev/null"
-                    // Stream local file contents into 'dd' on the device
-                    nd.executeShellV2Command(getRootWrappedCommand(ddCmd).toString(), f, baos, 15, TimeUnit.MINUTES, 1)
-                    baos.flush()
-                    println "... finished"
-                } finally {
-                    baos.close()
-                    if (!graceful) {
-                        startRuntime()
-                    }
-                }
+        }
+        println "flashing ${f.getAbsolutePath()} to ${parts[0]}"
+        ByteArrayOutputStream baos = new ByteArrayOutputStream()
+        try {
+            // Use Tradefed's DeviceManager and NativeDevice for robust file streaming to shell
+            DeviceManager mgr = new DeviceManager()
+            DeviceMonitorMultiplexer allocationMonitor = new DeviceMonitorMultiplexer()
+            NativeDeviceStateMonitor stateMonitor = new NativeDeviceStateMonitor(mgr, commander.device, false)
+            NativeDevice nd = new NativeDevice(commander.device, stateMonitor, allocationMonitor)
+            String ddCmd = parts[1].endsWith(".gz")
+                    ? "${ADBCommander.BB} zcat | ${ADBCommander.BB} dd of=${parts[0]} bs=4096 2>/dev/null"
+                    : "${ADBCommander.BB} dd of=${parts[0]} bs=4096 2>/dev/null"
+            // Stream local file contents into 'dd' on the device
+            nd.executeShellV2Command(getRootWrappedCommand(ddCmd).toString(), f, baos, 30, TimeUnit.MINUTES, 1)
+            baos.flush()
+            commander.execAsRoot("sync 2>/dev/null || true")
+            println "... finished"
+        } finally {
+            baos.close()
+            if (manageRuntime && !graceful) {
+                startRuntime()
             }
         }
     }
@@ -430,10 +455,10 @@ class RestoreHandler extends BackupRestoreHandler {
      */
     void doTarRestore(String tarConfig) {
         if (tarConfig == "media") {
-            File dataMediaFile = new File(localBackupDirectory + "data_media.tar.gz")
+            File dataMediaFile = new File(localBackupDirectory, "data_media.tar.gz")
             if (dataMediaFile.exists()) {
                 doTarRestore("data_media")
-                File dataMediaDrmFile = new File(localBackupDirectory + "data_mediadrm.tar.gz")
+                File dataMediaDrmFile = new File(localBackupDirectory, "data_mediadrm.tar.gz")
                 if (dataMediaDrmFile.exists()) {
                     doTarRestore("data_mediadrm")
                 }
@@ -441,36 +466,47 @@ class RestoreHandler extends BackupRestoreHandler {
             }
         }
         println "restoring ${tarConfig} to /data ..."
-        File f = new File(localBackupDirectory + tarConfig + ".tar.gz")
+        File f = new File(localBackupDirectory, tarConfig + ".tar.gz")
         if (!f.exists()) {
             println "${f.absolutePath} not found!"
             return
         }
         ByteArrayOutputStream baos = new ByteArrayOutputStream()
-        DeviceManager mgr = new DeviceManager()
-        DeviceMonitorMultiplexer allocationMonitor = new DeviceMonitorMultiplexer()
-        NativeDeviceStateMonitor stateMonitor = new NativeDeviceStateMonitor(mgr, commander.device, false)
-        NativeDevice nd = new NativeDevice(commander.device, stateMonitor, allocationMonitor)
-        String targetDir = "/data"
-        if (tarConfig == "data_media") {
-            commander.execAsRoot("mkdir -p /data/media")
-            targetDir = "/data/media"
-        } else if (tarConfig == "data_mediadrm") {
-            commander.execAsRoot("mkdir -p /data/mediadrm")
-            targetDir = "/data/mediadrm"
+        try {
+            DeviceManager mgr = new DeviceManager()
+            DeviceMonitorMultiplexer allocationMonitor = new DeviceMonitorMultiplexer()
+            NativeDeviceStateMonitor stateMonitor = new NativeDeviceStateMonitor(mgr, commander.device, false)
+            NativeDevice nd = new NativeDevice(commander.device, stateMonitor, allocationMonitor)
+            String targetDir = "/data"
+            String excludes = DATA_EXCLUDES.join(" ")
+            if (tarConfig == "data_media") {
+                commander.execAsRoot("mkdir -p /data/media")
+                targetDir = "/data/media"
+                excludes = "--exclude='./vendor/var/run'"
+            } else if (tarConfig == "data_mediadrm") {
+                commander.execAsRoot("mkdir -p /data/mediadrm")
+                targetDir = "/data/mediadrm"
+                excludes = "--exclude='./vendor/var/run'"
+            } else if (tarConfig == "media") {
+                excludes = "--exclude='./vendor/var/run'"
+            }
+            // Stream the archive into 'tar' on the device with a generous timeout for large /data or /data/media archives
+            nd.executeShellV2Command(getRootWrappedCommand("${ADBCommander.BB} tar -xzpf - -C ${targetDir} ${excludes} 2>&1 || true").toString(), f, baos, 30, TimeUnit.MINUTES, 1)
+            baos.flush()
+            String tarOut = baos.toString().trim()
+            if (tarOut) println tarOut
+            if (tarConfig == "media" || tarConfig == "data_media") {
+                commander.execAsRoot("chown -R media_rw:media_rw /data/media 2>/dev/null || true")
+                commander.execAsRoot("restorecon -FRDv /data/media")
+                if (tarConfig == "media") {
+                    commander.execAsRoot("restorecon -FRDv /data/mediadrm 2>/dev/null || true")
+                }
+            } else if (tarConfig == "data_mediadrm") {
+                commander.execAsRoot("restorecon -FRDv /data/mediadrm")
+            }
+            println "... finished"
+        } finally {
+            baos.close()
         }
-        // Stream the archive into 'tar' on the device, excluding FBE key directories and runtime sockets
-        String excludes = DATA_EXCLUDES.join(" ")
-        println nd.executeShellV2Command(getRootWrappedCommand("${ADBCommander.BB} tar -xzpf - -C ${targetDir} ${excludes} 2>&1 || true").toString(), f)
-        baos.flush()
-        println baos.toString()
-        if (tarConfig == "media" || tarConfig == "data_media") {
-            commander.execAsRoot("chown -R media_rw:media_rw /data/media 2>/dev/null || true")
-            commander.execAsRoot("restorecon -FRDv /data/media")
-        } else if (tarConfig == "data_mediadrm") {
-            commander.execAsRoot("restorecon -FRDv /data/mediadrm")
-        }
-        println "... finished"
-        baos.close()
     }
 }

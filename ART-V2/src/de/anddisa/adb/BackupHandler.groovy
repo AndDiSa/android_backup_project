@@ -62,7 +62,7 @@ class BackupHandler extends BackupRestoreHandler {
     void doImageBackup(String blockDevice) {
         new File(localBackupDirectory).mkdirs()
         String[] parts = blockDevice.split("/")
-        File localImg = new File(localBackupDirectory + "${parts[parts.length - 1]}.img")
+        File localImg = new File(localBackupDirectory, "${parts[parts.length - 1]}.img")
         FileReceiver frImg = new FileReceiver(localImg.path)
         commander.execAsRootForResult("${ADBCommander.BB} dd if=${blockDevice} bs=4096 2>/dev/null", frImg, 15, TimeUnit.MINUTES)
         frImg.flush()
@@ -302,7 +302,7 @@ class BackupHandler extends BackupRestoreHandler {
             return
         }
 
-        FileReceiver frTar = new FileReceiver(localBackupDirectory + "${tarConfig}.tar.gz")
+        FileReceiver frTar = new FileReceiver(new File(localBackupDirectory, "${tarConfig}.tar.gz").path)
         if (tarConfig.equals("data")) {
             // Avoid backing up duplicate User 0 app data while preserving the real directory
             String excludeDup = "--exclude='./user/0'"

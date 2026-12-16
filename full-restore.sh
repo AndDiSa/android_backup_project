@@ -166,7 +166,8 @@ if $image_backup; then
         #get data image location
         PARTITION=$($AS mount | tr -d '\r' | grep " /data " | cut -d ' ' -f1)
         echo "Restoring to $PARTITION"
-        zcat data.img.gz | $PV_CMD | $AS "$BB dd of=$PARTITION 2>/dev/null || true"
+        zcat data.img.gz | $PV_CMD | $AS "$BB dd of=$PARTITION bs=4096 2>/dev/null || true"
+        $AS "sync" 2>/dev/null || :
     else
         echo "data.img.gz not found!"
     fi
@@ -174,7 +175,4 @@ fi
 
 cleanup
 
-if ! $graceful; then
-    startRuntime
-fi
 popd > /dev/null
